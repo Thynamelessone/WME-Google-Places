@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         WME BRW Google Places
 // @namespace    BeRoWaz
-// @version      2026.09.06
+// @version      2026.12.14
 // @author       BeRoWaz
 // @description  Shows nearby Google Places next to the selected venue in the WME place editor
 // @match        https://*.waze.com/editor*
@@ -46,6 +46,130 @@
     let sdk = null;
 
     const warnedOnce = new Set();
+    let tabObserverInstalled = false;
+
+    function removePlacesBox() {
+        document.getElementById(BOX_ID)?.remove();
+    }
+
+    function isElementVisible(elNode) {
+        if (!elNode || !elNode.isConnected) return false;
+        const style = getComputedStyle(elNode);
+        if (style.display === "none" || style.visibility === "hidden") {
+            return false;
+        }
+        const rect = elNode.getBoundingClientRect();
+        return rect.width > 0 && rect.height > 0;
+    }
+
+    /**
+     * Returns true only when the active view inside #edit-panel is the
+     * place properties tab and not a script settings / other tab.
+     */
+    function isOnPlacePropertiesTab() {
+        const editPanel = document.querySelector(WME_DOM.editPanel);
+        if (!editPanel || !isElementVisible(editPanel)) {
+            return false;
+        }
+
+        // Check active tab elements if present inside #edit-panel.
+        const activeTab = editPanel.querySelector(
+            'wz-tab[active], wz-tab[selected], .nav-tabs > li.active, [role="tab"][aria-selected="true"]'
+        );
+
+        if (activeTab) {
+            const tabText = (
+                activeTab.getAttribute("label") ||
+                activeTab.getAttribute("title") ||
+                activeTab.textContent ||
+                ""
+            )
+                .trim()
+                .toLowerCase();
+
+            const tabId = (activeTab.id || "").toLowerCase();
+
+            // Block script settings / preferences tabs explicitly.
+            if (
+                tabText.includes("settings") ||
+                tabText.includes("options") ||
+                tabText.includes("preferences") ||
+                tabId.includes("settings") ||
+                tabId.includes("prefs")
+            ) {
+                return false;
+            }
+
+            // If tab label is known and not a place properties / general tab, block.
+            const isKnownPlaceTab =
+                tabText.includes("general") ||
+                tabText.includes("properties") ||
+                tabText.includes("place") ||
+                tabText.includes("venue");
+
+            if (tabText && !isKnownPlaceTab) {
+                return false;
+            }
+        }
+
+        // Require the external providers control or add button to exist and be visible
+        // within the place properties view.
+        const providersControl = editPanel.querySelector(
+            ".external-providers-control"
+        );
+        const addButton = findAddGooglePlaceButton();
+
+        if (providersControl && !isElementVisible(providersControl)) {
+            return false;
+        }
+
+        if (addButton && !isElementVisible(addButton)) {
+            return false;
+        }
+
+        return Boolean(providersControl || addButton);
+    }
+
+    function observeEditPanelTabs() {
+        if (tabObserverInstalled) return;
+
+        const editPanel = document.querySelector(WME_DOM.editPanel);
+        if (!editPanel) return;
+
+        tabObserverInstalled = true;
+
+        const syncWithActiveTab = () => {
+            if (!isOnPlacePropertiesTab()) {
+                removePlacesBox();
+                return;
+            }
+
+            const venue = getSelectedVenue();
+            if (!venue || venue.isResidential) {
+                removePlacesBox();
+                return;
+            }
+
+            if (!document.getElementById(BOX_ID)) {
+                renderEditorPanel();
+            }
+        };
+
+        editPanel.addEventListener("click", () => {
+            setTimeout(syncWithActiveTab, 0);
+        });
+
+        const observer = new MutationObserver(() => {
+            syncWithActiveTab();
+        });
+
+        observer.observe(editPanel, {
+            attributes: true,
+            attributeFilter: ["active", "selected", "aria-selected", "class", "style"],
+            childList: true,
+            subtree: true
+        });
+    }
 
     function colorWithAlpha(rgbString, alpha) {
         const match =
@@ -120,10 +244,6 @@
         );
     }
 
-    /**
-     * Show (or update) a one-line status message under the results box,
-     * e.g. after a failed "+" click.
-     */
     function setStatus(message) {
         const box = document.getElementById(BOX_ID);
 
@@ -153,10 +273,6 @@
         status.textContent = message;
     }
 
-    /**
-     * Renders a small red notice inside the results box
-     * explaining that something didn't populate.
-     */
     function errorNotice(message) {
         const colors = getColors();
 
@@ -704,27 +820,26 @@
     }
 
     function findFallbackAnchor() {
-        return (
-            document.querySelector(
-                ".external-providers-control"
-            ) ||
-            document.querySelector(
-                WME_DOM.editPanel
-            )
+        return document.querySelector(
+            ".external-providers-control"
         );
     }
 
     async function insertGooglePlacesTable(
         content
     ) {
-        document
-            .getElementById(BOX_ID)
-            ?.remove();
+        removePlacesBox();
 
-        if (!content) return;
+        if (!content || !isOnPlacePropertiesTab()) {
+            return;
+        }
 
         const button =
             await waitForAddGooglePlaceButton();
+
+        if (!isOnPlacePropertiesTab()) {
+            return;
+        }
 
         const anchor =
             button ||
@@ -733,7 +848,7 @@
         if (!anchor) {
             warnOnce(
                 "add-google-place-anchor",
-                "Could not find anywhere in the editor panel to show results."
+                "Could not find the place properties anchor to show results."
             );
 
             return;
@@ -759,44 +874,33 @@
 
         box.appendChild(content);
 
-        if (button) {
-            button.insertAdjacentElement(
-                "afterend",
-                box
-            );
-        } else {
-            anchor.insertAdjacentElement(
-                "afterend",
-                box
-            );
-        }
+        button.insertAdjacentElement
+            ? anchor.insertAdjacentElement(
+                  "afterend",
+                  box
+              )
+            : anchor.parentNode?.insertBefore(
+                  box,
+                  anchor.nextSibling
+              );
     }
 
     async function renderEditorPanel() {
+        observeEditPanelTabs();
+
         // Always remove any existing Google Places box first.
-        document
-            .getElementById(BOX_ID)
-            ?.remove();
+        removePlacesBox();
 
-        const venue = getSelectedVenue();
-
-        if (!venue) return;
-
-        /*
-         * RESIDENTIAL PLACES
-         *
-         * WME exposes residential places through
-         * venue.isResidential.
-         *
-         * Do not show the Google Places results,
-         * fallback error message, or perform the
-         * Google Places search for residences.
-         */
-        if (venue.isResidential) {
+        if (!isOnPlacePropertiesTab()) {
             return;
         }
 
-        // Remember which venue we started with.
+        const venue = getSelectedVenue();
+
+        if (!venue || venue.isResidential) {
+            return;
+        }
+
         const venueId =
             getSelectedVenueId();
 
@@ -805,11 +909,6 @@
                 venue
             );
 
-        /*
-         * The Google Places request is asynchronous.
-         * Check that the user hasn't selected another
-         * venue while it was running.
-         */
         const currentVenue =
             getSelectedVenue();
 
@@ -817,13 +916,12 @@
             getSelectedVenueId();
 
         if (
+            !isOnPlacePropertiesTab() ||
             !currentVenue ||
             currentVenueId !== venueId ||
             currentVenue.isResidential
         ) {
-            document
-                .getElementById(BOX_ID)
-                ?.remove();
+            removePlacesBox();
 
             return;
         }
@@ -845,6 +943,8 @@
             });
         }
 
+        observeEditPanelTabs();
+
         sdk.Events.on({
             eventName:
                 "wme-feature-editor-opened",
@@ -856,6 +956,8 @@
                     featureType === "venue"
                 ) {
                     renderEditorPanel();
+                } else {
+                    removePlacesBox();
                 }
             }
         });
@@ -868,29 +970,16 @@
                 const venue =
                     getSelectedVenue();
 
-                /*
-                 * Remove the Google Places box when:
-                 * - nothing is selected
-                 * - the selection isn't a venue
-                 * - the selected venue is residential
-                 */
                 if (
                     !venue ||
-                    venue.isResidential
+                    venue.isResidential ||
+                    !isOnPlacePropertiesTab()
                 ) {
-                    document
-                        .getElementById(
-                            BOX_ID
-                        )
-                        ?.remove();
+                    removePlacesBox();
 
                     return;
                 }
 
-                /*
-                 * If another non-residential venue
-                 * is selected, render its results.
-                 */
                 renderEditorPanel();
             }
         });
