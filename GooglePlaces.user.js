@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         WME BRW Google Places
 // @namespace    BeRoWaz
-// @version      2026.12.14
+// @version      2026.12.17
 // @author       BeRoWaz
 // @description  Shows nearby Google Places next to the selected venue in the WME place editor
 // @match        https://*.waze.com/editor*
@@ -47,9 +47,12 @@
 
     const warnedOnce = new Set();
     let tabObserverInstalled = false;
+    let renderGeneration = 0;
+    let isInsertingBox = false;
+    let syncDebounceTimer = null;
 
     function removePlacesBox() {
-        document.getElementById(BOX_ID)?.remove();
+        document.querySelectorAll(`#${BOX_ID}`).forEach((node) => node.remove());
     }
 
     function isElementVisible(elNode) {
@@ -130,6 +133,33 @@
         return Boolean(providersControl || addButton);
     }
 
+    function scheduleTabSync(delayMs = 50) {
+        if (syncDebounceTimer !== null) {
+            clearTimeout(syncDebounceTimer);
+        }
+
+        syncDebounceTimer = setTimeout(() => {
+            syncDebounceTimer = null;
+
+            if (!isOnPlacePropertiesTab()) {
+                renderGeneration++;
+                removePlacesBox();
+                return;
+            }
+
+            const venue = getSelectedVenue();
+            if (!venue || venue.isResidential) {
+                renderGeneration++;
+                removePlacesBox();
+                return;
+            }
+
+            if (!document.getElementById(BOX_ID)) {
+                renderEditorPanel();
+            }
+        }, delayMs);
+    }
+
     function observeEditPanelTabs() {
         if (tabObserverInstalled) return;
 
@@ -138,29 +168,35 @@
 
         tabObserverInstalled = true;
 
-        const syncWithActiveTab = () => {
-            if (!isOnPlacePropertiesTab()) {
-                removePlacesBox();
-                return;
-            }
-
-            const venue = getSelectedVenue();
-            if (!venue || venue.isResidential) {
-                removePlacesBox();
-                return;
-            }
-
-            if (!document.getElementById(BOX_ID)) {
-                renderEditorPanel();
-            }
-        };
-
         editPanel.addEventListener("click", () => {
-            setTimeout(syncWithActiveTab, 0);
+            scheduleTabSync(25);
         });
 
-        const observer = new MutationObserver(() => {
-            syncWithActiveTab();
+        const observer = new MutationObserver((mutations) => {
+            if (isInsertingBox) return;
+
+            // Ignore mutations that only add/remove our own places box.
+            const onlyOwnBoxMutated = mutations.every((m) => {
+                const targetIsBox =
+                    m.target instanceof Element &&
+                    (m.target.id === BOX_ID || Boolean(m.target.closest(`#${BOX_ID}`)));
+                const addedOnlyBox =
+                    m.addedNodes.length > 0 &&
+                    [...m.addedNodes].every(
+                        (n) => n instanceof Element && n.id === BOX_ID
+                    );
+                const removedOnlyBox =
+                    m.removedNodes.length > 0 &&
+                    [...m.removedNodes].every(
+                        (n) => n instanceof Element && n.id === BOX_ID
+                    );
+
+                return targetIsBox || addedOnlyBox || removedOnlyBox;
+            });
+
+            if (onlyOwnBoxMutated) return;
+
+            scheduleTabSync(50);
         });
 
         observer.observe(editPanel, {
@@ -826,8 +862,13 @@
     }
 
     async function insertGooglePlacesTable(
-        content
+        content,
+        generation
     ) {
+        if (generation !== renderGeneration) {
+            return;
+        }
+
         removePlacesBox();
 
         if (!content || !isOnPlacePropertiesTab()) {
@@ -837,7 +878,7 @@
         const button =
             await waitForAddGooglePlaceButton();
 
-        if (!isOnPlacePropertiesTab()) {
+        if (generation !== renderGeneration || !isOnPlacePropertiesTab()) {
             return;
         }
 
@@ -874,19 +915,32 @@
 
         box.appendChild(content);
 
-        button.insertAdjacentElement
-            ? anchor.insertAdjacentElement(
-                  "afterend",
-                  box
-              )
-            : anchor.parentNode?.insertBefore(
-                  box,
-                  anchor.nextSibling
-              );
+        // Guard against re-entrant MutationObserver fires during DOM insertion
+        // and guarantee only one #wazept-google-places-box exists afterward.
+        isInsertingBox = true;
+        try {
+            removePlacesBox();
+
+            if (typeof anchor.insertAdjacentElement === "function") {
+                anchor.insertAdjacentElement("afterend", box);
+            } else {
+                anchor.parentNode?.insertBefore(box, anchor.nextSibling);
+            }
+
+            // If a duplicate was somehow inserted concurrently, keep only the latest.
+            const allBoxes = [...document.querySelectorAll(`#${BOX_ID}`)];
+            for (let i = 0; i < allBoxes.length - 1; i++) {
+                allBoxes[i].remove();
+            }
+        } finally {
+            isInsertingBox = false;
+        }
     }
 
     async function renderEditorPanel() {
         observeEditPanelTabs();
+
+        const generation = ++renderGeneration;
 
         // Always remove any existing Google Places box first.
         removePlacesBox();
@@ -909,6 +963,10 @@
                 venue
             );
 
+        if (generation !== renderGeneration) {
+            return;
+        }
+
         const currentVenue =
             getSelectedVenue();
 
@@ -926,8 +984,9 @@
             return;
         }
 
-        insertGooglePlacesTable(
-            googleExtras?.content || null
+        await insertGooglePlacesTable(
+            googleExtras?.content || null,
+            generation
         );
     }
 
@@ -957,6 +1016,7 @@
                 ) {
                     renderEditorPanel();
                 } else {
+                    renderGeneration++;
                     removePlacesBox();
                 }
             }
@@ -975,6 +1035,7 @@
                     venue.isResidential ||
                     !isOnPlacePropertiesTab()
                 ) {
+                    renderGeneration++;
                     removePlacesBox();
 
                     return;
